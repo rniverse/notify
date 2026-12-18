@@ -49,11 +49,33 @@ const emailPayload = t.object({
 	),
 });
 
+/**
+ * `expiresAt`: an RFC 3339 time (`2026-12-18T12:00:00Z`, an offset instead of
+ * `Z` is fine). Past it the notification is never sent — it is failed
+ * instead, whether that is on the first try or a retry hours later (a
+ * password-reset link that is dead by then shouldn't arrive at all).
+ */
+const RFC3339 =
+	/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
+const expiresAt = t.optional(
+	t.pipe(
+		t.string(),
+		t.regex(
+			RFC3339,
+			'expiresAt must be an RFC 3339 time, e.g. 2026-12-18T12:00:00Z',
+		),
+		t.check(
+			(v) => Number.isFinite(Date.parse(v)),
+			'expiresAt is not a valid time',
+		),
+	),
+);
+
 // Discriminated union on `channel` (spec §6) — one arm per channel. `sms`,
 // `whatsapp`, etc. each get a new arm + a new provider wrapper later; nothing
 // here changes shape for that.
 const notification = t.variant('channel', [
-	t.object({ channel: t.literal('email'), payload: emailPayload }),
+	t.object({ channel: t.literal('email'), payload: emailPayload, expiresAt }),
 ]);
 
 // Same shape plus `id` — the Kafka wire format (spec §8). Used by the
@@ -67,6 +89,7 @@ const notificationMessage = t.variant('channel', [
 		id: t.pipe(text(limits.id), t.minLength(1)),
 		channel: t.literal('email'),
 		payload: emailPayload,
+		expiresAt,
 	}),
 ]);
 

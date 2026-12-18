@@ -20,8 +20,9 @@ export async function submit(input: {
 	id: string;
 	channel: NotificationChannel;
 	payload: unknown;
+	expiresAt?: Date;
 }): Promise<{ published: boolean }> {
-	const { id, channel, payload } = input;
+	const { id, channel, payload, expiresAt } = input;
 	const PRODUCER = config.kafka.producers.notifier;
 	// Not `ready` while Kafka is down or still recovering — it follows the
 	// connector's state — so don't wait on it, fall back to the pending row.
@@ -35,6 +36,7 @@ export async function submit(input: {
 				channel,
 				payload,
 				max_attempts: config.notification.maxAttempts,
+				expires_at: expiresAt ?? null,
 			})
 			// The same id again (a client retry with its Idempotency-Key): one row.
 			.onConflictDoNothing({ target: notifications.id });
@@ -56,7 +58,17 @@ export async function submit(input: {
 				producer.getInstance().send({
 					topic: PRODUCER.topic,
 					// `v`: wire-format version (schema$notification.message).
-					messages: [{ value: JSON.stringify({ v: 1, id, channel, payload }) }], // unkeyed — spec §10
+					messages: [
+						{
+							value: JSON.stringify({
+								v: 1,
+								id,
+								channel,
+								payload,
+								...(expiresAt ? { expiresAt: expiresAt.toISOString() } : {}),
+							}),
+						},
+					], // unkeyed — spec §10
 				}),
 			config.kafka.publishTimeoutMs,
 		);
@@ -72,4 +84,32 @@ export async function submit(input: {
 		);
 		return fallback();
 	}
+}
+
+/**
+ * Write the pending row for a request with an Idempotency-Key before
+ * anything else happens to it (publish or send), so the key is taken at
+ * once: a second request under it — even while the first is still in Kafka
+ * — finds this row and its body (spec §3). Returns false when a row with
+ * this id already exists; nothing is changed then.
+ */
+export async function reserve(input: {
+	id: string;
+	channel: NotificationChannel;
+	payload: unknown;
+	maxAttempts: number;
+	expiresAt?: Date;
+}): Promise<boolean> {
+	const inserted = await pg()
+		.insert(notifications)
+		.values({
+			id: input.id,
+			channel: input.channel,
+			payload: input.payload,
+			max_attempts: input.maxAttempts,
+			expires_at: input.expiresAt ?? null,
+		})
+		.onConflictDoNothing({ target: notifications.id })
+		.returning({ id: notifications.id });
+	return inserted.length > 0;
 }

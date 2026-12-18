@@ -195,8 +195,18 @@ describe('retry job — sweep', () => {
 });
 
 describe('retry job — start/stop', () => {
+	const env = (vars: Record<string, string>) => {
+		Object.assign(process.env, vars);
+		return () => {
+			for (const name of Object.keys(vars)) delete process.env[name];
+		};
+	};
+
 	it('stop waits for a sweep in progress before resolving', async () => {
-		process.env.NOTIFICATION_RETRY_EVERY = '1s';
+		const restore = env({
+			NOTIFICATION_RETRY_EVERY: '2s',
+			RESEND_TIMEOUT_MS: '1000',
+		});
 		try {
 			const [row] = await due(1);
 			fake.next({ delayMs: 600 });
@@ -206,9 +216,94 @@ describe('retry job — start/stop', () => {
 			// Postgres may close now: the sweep has finished its writes.
 			expect((await rows.notification(row!.id))?.status).toBe('sent');
 		} finally {
-			delete process.env.NOTIFICATION_RETRY_EVERY;
+			restore();
 		}
 	});
+
+	it('stop ends a long batch after the send in hand: nothing more is sent, the rest is released, due at once', async () => {
+		const restore = env({
+			NOTIFICATION_RETRY_EVERY: '2s',
+			RESEND_TIMEOUT_MS: '1000',
+			NOTIFICATION_RETRY_GAP_MS: '0',
+		});
+		try {
+			const list = await due(10);
+			fake.next(...list.map(() => ({ delayMs: 300 })));
+			const stop = start();
+			await until(() => fake.requests.length === 2, { ms: 5_000 });
+			const stoppedAt = Date.now();
+			await stop();
+			expect(Date.now() - stoppedAt).toBeLessThan(1_000);
+			const sends = fake.requests.length;
+			expect(sends).toBeLessThanOrEqual(3);
+			await Bun.sleep(500);
+			expect(fake.requests.length).toBe(sends); // nothing after stop
+			// The unsent ones are due again for the next sweep, not in an interval.
+			const left = await pg()
+				.select()
+				.from(notifications)
+				.where(sql`${notifications.status} = 'pending'`);
+			expect(left.length).toBe(10 - sends);
+			for (const row of left) {
+				expect(Date.now() - row.updated_at.getTime()).toBeGreaterThan(2_000);
+			}
+		} finally {
+			restore();
+		}
+	});
+
+	it('once the process is shutting down, no sweep starts and a running one sends nothing more', async () => {
+		const restore = env({
+			NOTIFICATION_RETRY_EVERY: '2s',
+			RESEND_TIMEOUT_MS: '1000',
+			NOTIFICATION_RETRY_GAP_MS: '0',
+		});
+		let down = true;
+		const stop = start({ shuttingDown: () => down });
+		try {
+			const list = await due(3);
+			await Bun.sleep(2_300); // a tick came and went
+			expect(fake.requests).toHaveLength(0);
+			down = false;
+			fake.next(...list.map(() => ({ delayMs: 400 })));
+			await until(() => fake.requests.length === 1, { ms: 5_000 });
+			down = true; // the shutdown starts mid-batch, before stop()
+			await Bun.sleep(800);
+			expect(fake.requests).toHaveLength(1);
+		} finally {
+			await stop();
+			restore();
+		}
+	}, 15_000);
+
+	it('a batch that outlasts the interval: a second instance takes the rows not reached, and each row is sent once', async () => {
+		const restore = env({
+			NOTIFICATION_RETRY_EVERY: '2s',
+			RESEND_TIMEOUT_MS: '1000',
+			NOTIFICATION_RETRY_GAP_MS: '0',
+		});
+		try {
+			const list = await due(4);
+			// Each send takes 900ms: the batch takes ~3.6s, past the 2s interval.
+			fake.next(...list.map(() => ({ delayMs: 900 })));
+			const first = sweep();
+			await Bun.sleep(2_300);
+			const second = sweep(); // another instance's tick
+			const [a, b] = await Promise.all([first, second]);
+			expect(a).toBe(4);
+			expect(b).toBeGreaterThan(0); // it did take over some rows
+			await fake.settle();
+			const keys = fake.requests.map((r) => r.key);
+			expect(new Set(keys).size).toBe(keys.length); // no row sent twice
+			expect(keys.sort()).toEqual(list.map((row) => row.id).sort());
+			for (const row of list) {
+				expect((await rows.notification(row.id))?.status).toBe('sent');
+				expect(await rows.failures(row.id)).toHaveLength(0);
+			}
+		} finally {
+			restore();
+		}
+	}, 20_000);
 });
 
 describe('lock keys', () => {

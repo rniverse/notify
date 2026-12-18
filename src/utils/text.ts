@@ -8,18 +8,6 @@ export function scrub(value: string): string {
 	return value.replaceAll('\u0000', '\uFFFD').toWellFormed();
 }
 
-/** `scrub` applied to every string (keys included) inside a JSON value. */
-export function scrubJSON(value: unknown): unknown {
-	if (typeof value === 'string') return scrub(value);
-	if (Array.isArray(value)) return value.map(scrubJSON);
-	if (value && typeof value === 'object') {
-		return Object.fromEntries(
-			Object.entries(value).map(([k, v]) => [scrub(k), scrubJSON(v)]),
-		);
-	}
-	return value;
-}
-
 /** JSON with object keys sorted — equal for equal values, whatever the key order. */
 export function canonical(value: unknown): string {
 	return JSON.stringify(value, (_key, v: unknown) =>

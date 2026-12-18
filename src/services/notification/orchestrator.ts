@@ -3,12 +3,15 @@ import { failed_notifications, failures, notifications } from '@db/schema';
 import { and, eq, ne, sql } from '@rniverse/connectors/drizzle';
 import { ulid } from '@rniverse/utils/id';
 import { log } from '@rniverse/utils/logger';
+import { t } from '@rniverse/utils/valibot';
+import { schema$notification } from '@schema/api/notification.schema';
 import type {
 	NotificationInput,
 	SendOpts,
 	SendOutcome,
 	SendSource,
 } from '@schema/types';
+import { asNotStorable } from '@utils/postgres';
 import { scrub } from '@utils/text';
 import { dispatch } from './dispatch';
 
@@ -83,12 +86,13 @@ export const store = {
 
 	/**
 	 * Keep it pending for the sweep, with the failure audited in the same
-	 * transaction. Returns false when the row turned out to be `sent` (a
+	 * transaction. `refund`: the outcome was transient, so the attempt
+	 * `claim` counted is given back (the audit row still names it). Returns false when the row turned out to be `sent` (a
 	 * concurrent send under the same id won) — that is left alone.
 	 */
 	async retry(
 		row: Row,
-		failure: { reason: string; source: SendSource },
+		failure: { reason: string; source: SendSource; refund?: boolean },
 	): Promise<boolean> {
 		return pg().transaction(async (tx) => {
 			await tx.insert(failures).values({
@@ -100,7 +104,16 @@ export const store = {
 			});
 			const updated = await tx
 				.update(notifications)
-				.set({ status: 'pending', updated_at: sql`now()` })
+				.set({
+					status: 'pending',
+					updated_at: sql`now()`,
+					// A transient outcome: give back the attempt `claim` took.
+					...(failure.refund
+						? {
+								current_attempt: sql`greatest(${notifications.current_attempt} - 1, 0)`,
+							}
+						: {}),
+				})
 				.where(
 					and(eq(notifications.id, row.id), ne(notifications.status, 'sent')),
 				)
@@ -156,18 +169,20 @@ export const store = {
 	},
 };
 
-// Orchestration layer (spec §7) — the only thing consumer, retry cron, and
-// the sync API call. Dispatches by channel, wires `id` through as the
-// provider idempotency key, owns pending/sent/failed_notifications bookkeeping.
-// Metrics cron bypasses this and calls service$email.send() directly.
-export async function send(
+type Prepared = { outcome: SendOutcome } | { row: Row; outcome?: undefined };
+
+/**
+ * Everything before the dispatch: skip what is already sent or failed, fail
+ * what is past its time, else claim (record the attempt). Every write here
+ * happens before anything is sent, so one Postgres refuses for the data
+ * itself can be reported as such (NotStorableError) by `send`.
+ */
+async function prepare(
 	notification: NotificationInput,
-	opts: SendOpts = {},
-): Promise<SendOutcome> {
-	const source = opts.source ?? 'manual';
+	source: SendSource,
+): Promise<Prepared> {
 	const client = pg();
 	const { id, channel, payload } = notification;
-	log.info({ id, channel, source }, 'notification.send: start');
 
 	const [existing] = await client
 		.select()
@@ -179,7 +194,7 @@ export async function send(
 	// idempotency key (spec §3).
 	if (existing?.status === 'sent') {
 		log.info({ id }, 'notification.send: already sent, skipping');
-		return { status: 'sent', id };
+		return { outcome: { status: 'sent', id } };
 	}
 
 	// Already given up on: a redelivered message must not send it again.
@@ -191,7 +206,7 @@ export async function send(
 			.limit(1);
 		if (failed) {
 			log.info({ id }, 'notification.send: already failed, skipping');
-			return { status: 'failed', id };
+			return { outcome: { status: 'failed', id } };
 		}
 	}
 
@@ -220,20 +235,66 @@ export async function send(
 			updated_at: createdAt,
 		};
 		if (!(await store.fail(row, { reason: stale, source }))) {
-			return { status: 'sent', id };
+			return { outcome: { status: 'sent', id } };
 		}
 		log.error({ id, channel, reason: stale }, 'notification.send: not sent');
-		return { status: 'failed', id };
+		return { outcome: { status: 'failed', id } };
 	}
 
 	const row = await store.claim(notification, terms);
 	if (!row) {
 		log.info({ id }, 'notification.send: sent meanwhile, skipping');
-		return { status: 'sent', id };
+		return { outcome: { status: 'sent', id } };
+	}
+	return { row };
+}
+
+// Orchestration layer (spec §7) — the only thing consumer, retry cron, and
+// the sync API call. Dispatches by channel, wires `id` through as the
+// provider idempotency key, owns pending/sent/failed_notifications bookkeeping.
+// Metrics cron bypasses this and calls service$email.send() directly.
+//
+// Throws NotStorableError when Postgres refuses the notification's data
+// before anything was sent (a poison message for the consumer); any other
+// error (Postgres down, ...) as it is.
+export async function send(
+	notification: NotificationInput,
+	opts: SendOpts = {},
+): Promise<SendOutcome> {
+	const source = opts.source ?? 'manual';
+	const { id, channel } = notification;
+	log.info({ id, channel, source }, 'notification.send: start');
+
+	let prepared: Prepared;
+	try {
+		prepared = await prepare(notification, source);
+	} catch (error) {
+		throw asNotStorable(error);
+	}
+	if (prepared.outcome) return prepared.outcome;
+	const { row } = prepared;
+
+	// What goes out is the stored row, not this call's input: under one id
+	// (an Idempotency-Key) only the body stored first is ever sent.
+	const stored = t.safeParse(schema$notification.send, {
+		channel: row.channel,
+		payload: row.payload,
+	});
+	if (!stored.success) {
+		const reason = stored.issues.map((issue) => issue.message).join('; ');
+		if (!(await store.fail(row, { reason: `unsendable: ${reason}`, source }))) {
+			return { status: 'sent', id };
+		}
+		log.error({ id, reason }, 'notification.send: stored row unsendable');
+		return { status: 'failed', id };
 	}
 
 	const dispatchStartedAt = Date.now();
-	const result = await dispatch(channel, payload, id);
+	const result = await dispatch(
+		stored.output.channel,
+		stored.output.payload,
+		id,
+	);
 	const dispatchMs = Date.now() - dispatchStartedAt;
 	const attempt = row.current_attempt;
 
@@ -243,10 +304,11 @@ export async function send(
 		return { status: 'sent', id };
 	}
 
-	const { reason, retryable, rateLimited } = result.error;
-	// A transient outcome (timeout, 429, 5xx, network) uses no attempt up:
-	// the email may even have gone out. It stays pending until the
-	// idempotency window ends. Only a definite rejection counts.
+	const { reason, retryable, rateLimited, misconfigured } = result.error;
+	// A transient outcome (timeout, 429, 5xx, network, a rejected API key)
+	// uses no attempt up — `store.retry` gives the claimed one back: the
+	// email may even have gone out. It stays pending until the idempotency
+	// window ends. Only a definite rejection counts against max_attempts.
 	const exhausted =
 		!retryable && (attempt >= row.max_attempts || isExpired(row.expires_at));
 
@@ -261,20 +323,26 @@ export async function send(
 		return { status: 'failed', id };
 	}
 
-	if (!(await store.retry(row, { reason, source }))) {
+	if (!(await store.retry(row, { reason, source, refund: retryable }))) {
 		return { status: 'sent', id };
 	}
-	log.warn(
-		{
-			id,
-			channel,
-			attempt,
-			max_attempts: row.max_attempts,
-			retryable,
-			dispatchMs,
-			reason,
-		},
-		'notification.send: not sent, will retry',
-	);
+	const details = {
+		id,
+		channel,
+		attempt,
+		max_attempts: row.max_attempts,
+		retryable,
+		dispatchMs,
+		reason,
+	};
+	if (misconfigured) {
+		// Every send fails the same way until someone fixes the key.
+		log.error(
+			details,
+			'notification.send: provider refused our API key — kept pending, fix RESEND_API_KEY',
+		);
+	} else {
+		log.warn(details, 'notification.send: not sent, will retry');
+	}
 	return { status: 'pending', id, ...(rateLimited ? { rateLimited } : {}) };
 }

@@ -6,18 +6,32 @@ import type { EmailPayload } from '@schema/api/notification.schema';
 
 /**
  * Why a send didn't succeed. `retryable` is false only for a definite
- * rejection (a 4xx other than 409 concurrent/429) — the email was not sent
- * and sending the same thing again won't change that. Everything else (a
- * timeout, a network failure, 429, 5xx, a concurrent request under the same
- * idempotency key) is retryable: the outcome is unknown or temporary, so the
- * notification stays pending and is sent again later under the same key.
+ * rejection of this email (a 4xx other than 409 concurrent, 429 and an API
+ * key error) — sending the same thing again won't change that. Everything
+ * else (a timeout, a network failure, 429, 5xx, a concurrent request under
+ * the same idempotency key, our API key refused) is retryable: the outcome
+ * is unknown or temporary, or not this email's fault, so the notification
+ * stays pending and is sent again later under the same key.
  */
 export type ProviderError = {
 	retryable: boolean;
 	/** 429: the provider asked us to slow down. */
 	rateLimited: boolean;
+	/** 401, or 403 for the API key: our configuration, not the email. */
+	misconfigured: boolean;
 	reason: string;
 };
+
+/**
+ * Resend's errors about the API key itself (401 missing/restricted key, 403
+ * invalid key). A rotated or revoked key fails every send the same way — not
+ * a reason to give up on each notification for good.
+ */
+const KEY_ERRORS = new Set([
+	'missing_api_key',
+	'invalid_api_key',
+	'restricted_api_key',
+]);
 
 type ResendError = { name?: unknown; statusCode?: unknown; message?: unknown };
 
@@ -40,23 +54,35 @@ export function describe(error: unknown): string {
 /** Classify what Resend's SDK returned (it returns API errors, never throws them). */
 export function classify(error: unknown): ProviderError {
 	const reason = describe(error);
+	const transient = {
+		retryable: true,
+		rateLimited: false,
+		misconfigured: false,
+		reason,
+	};
 	if (error instanceof Error) {
 		// Timed out or threw: the request may still have reached Resend.
-		return { retryable: true, rateLimited: false, reason };
+		return transient;
 	}
 	const { name, statusCode } = (error ?? {}) as ResendError;
 	if (typeof statusCode !== 'number') {
 		// The SDK reports a network failure as statusCode null.
-		return { retryable: true, rateLimited: false, reason };
+		return transient;
 	}
-	if (statusCode === 429) return { retryable: true, rateLimited: true, reason };
-	if (statusCode >= 500) return { retryable: true, rateLimited: false, reason };
+	if (statusCode === 429) return { ...transient, rateLimited: true };
+	if (statusCode >= 500) return transient;
 	// The same idempotency key is still in flight elsewhere — its result
 	// decides; ask again later.
 	if (statusCode === 409 && name === 'concurrent_idempotent_requests') {
-		return { retryable: true, rateLimited: false, reason };
+		return transient;
 	}
-	return { retryable: false, rateLimited: false, reason };
+	if (
+		statusCode === 401 ||
+		(statusCode === 403 && typeof name === 'string' && KEY_ERRORS.has(name))
+	) {
+		return { ...transient, misconfigured: true };
+	}
+	return { ...transient, retryable: false };
 }
 
 // Deliberately returns a Result rather than throwing, unlike aham's

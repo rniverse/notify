@@ -4,6 +4,7 @@ import { connections, kafka } from '@connections';
 import { consumers } from '@consumers';
 import { BOOTSTRAP_ERRORS } from '@enums/errors.enum';
 import { job$retry } from '@jobs/retry.job';
+import { isShuttingDown } from '@rniverse/shared';
 import { boot, createApp, listen } from '@rniverse/shared/elysia';
 
 export const init = async () => {
@@ -27,7 +28,8 @@ if (import.meta.main) {
 	let stopRetry: (() => Promise<void>) | undefined;
 	const start = async () => {
 		const app = await init();
-		stopRetry = job$retry.start();
+		// A signal during init(): don't start a job the shutdown must then stop.
+		if (!isShuttingDown()) stopRetry = job$retry.start();
 		return app;
 	};
 	boot(start, config.server, async () => {

@@ -2,6 +2,7 @@ import { describe, expect, it } from 'bun:test';
 import { idFor } from '@api/notification.api';
 import { enum$error } from '@enums/errors.enum';
 import { limits } from '@schema/api/notification.schema';
+import { service$notification } from '@services';
 import { call, email, fake, getApp, rows, UNVERIFIED_FROM } from '../utils';
 
 const SYNC = '/api/notification/send/sync';
@@ -156,6 +157,11 @@ describe('POST /api/notification/send/sync', () => {
 			{ channel: 'sms', payload: { to: ['a@b.co'], subject: 's', html: 'h' } },
 		],
 		['a missing payload', { channel: 'email' }],
+		['an expiresAt that is not a time', { ...email('x'), expiresAt: 'soon' }],
+		[
+			'an expiresAt without a zone',
+			{ ...email('x'), expiresAt: '2030-01-01T00:00:00' },
+		],
 		...invalid(),
 	])('rejects %s → 422', async (_label, body) => {
 		const app = await getApp();
@@ -163,6 +169,44 @@ describe('POST /api/notification/send/sync', () => {
 		expect(status).toBe(422);
 		expect(res.error.code).toBe(enum$error.codes.VALIDATION_FAILED);
 		expect(fake.requests).toHaveLength(0);
+	});
+
+	describe('expiresAt', () => {
+		it('already past → never sent, failed (502)', async () => {
+			const app = await getApp();
+			const { status } = await call(app, 'POST', SYNC, {
+				body: {
+					...email('sync-expired'),
+					expiresAt: new Date(Date.now() - 1_000).toISOString(),
+				},
+			});
+			expect(status).toBe(502);
+			expect(fake.requests).toHaveLength(0);
+		});
+
+		it('a 202 pending send is not sent by the sweep once it has expired', async () => {
+			const app = await getApp();
+			fake.next({ status: 503 });
+			const { status, body } = await call(app, 'POST', SYNC, {
+				body: {
+					...email('sync-expires'),
+					expiresAt: new Date(Date.now() + 300).toISOString(),
+				},
+			});
+			expect(status).toBe(202);
+			const { id } = body.data;
+			expect((await rows.notification(id))?.expires_at).toBeInstanceOf(Date);
+			await Bun.sleep(400);
+			// What the sweep does with it later (same id, its own row's terms).
+			const later = await service$notification.send(
+				{ id, ...email('sync-expires') },
+				{ source: 'cron' },
+			);
+			expect(later.status).toBe('failed');
+			expect(fake.requests).toHaveLength(1);
+			const audit = await rows.failures(id);
+			expect(audit.at(-1)?.reason).toBe('expired before it could be sent');
+		});
 	});
 
 	it(`accepts ${limits.recipients} recipients`, async () => {

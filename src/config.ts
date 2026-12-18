@@ -136,8 +136,36 @@ export const config = Object.freeze({
 	// `cron`: cron expression for a fixed time of day.
 	jobs: {
 		retry: {
+			/**
+			 * At least RESEND_TIMEOUT_MS + 1s: a row being sent is kept out of
+			 * other sweeps for one interval from the start of its send, so a
+			 * send must always end inside it (else a second instance could
+			 * send it again meanwhile).
+			 */
 			get every() {
-				return every('NOTIFICATION_RETRY_EVERY', '5m', 1_000);
+				const raw = every('NOTIFICATION_RETRY_EVERY', '5m', 1_000);
+				const minMs = config.resend.timeoutMs + 1_000;
+				if (duration.toMs(raw) < minMs) {
+					throw new Error(
+						`Invalid NOTIFICATION_RETRY_EVERY: "${raw}" — must be at least RESEND_TIMEOUT_MS + 1s (${minMs}ms)`,
+					);
+				}
+				return raw;
+			},
+			/**
+			 * Most rows one sweep claims. A sweep may run past an interval
+			 * (another instance then takes the rows it hasn't reached), so this
+			 * mostly bounds how long one instance is busy. After a long outage
+			 * the backlog drains at about this many rows per interval: raise it
+			 * (or shorten the interval) if that would run past the 23h
+			 * idempotency window.
+			 */
+			get batch() {
+				return int('NOTIFICATION_RETRY_BATCH', {
+					min: 1,
+					max: 1_000,
+					fallback: 100,
+				});
 			},
 			/**
 			 * Minimum gap between two sends in one sweep (ms). Resend allows

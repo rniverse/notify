@@ -68,9 +68,10 @@ describe('service$notification.send', () => {
 
 	it('a pending row that later succeeds → sent, attempt carried on', async () => {
 		const id = ulid.generate();
+		fake.next({ status: 422, name: 'validation_error' }); // a definite rejection
 		await service$notification.send({
 			id,
-			...failing('then-ok'),
+			...email('then-ok'),
 			maxAttempts: 3,
 		});
 		const outcome = await service$notification.send({
@@ -81,6 +82,21 @@ describe('service$notification.send', () => {
 		const row = await rows.notification(id);
 		expect(row?.status).toBe('sent');
 		expect(row?.current_attempt).toBe(2);
+	});
+
+	it('a later send under the same id sends the stored body, never its own', async () => {
+		const id = ulid.generate();
+		fake.next({ status: 503 });
+		await service$notification.send({ id, ...email('stored-first') });
+		const outcome = await service$notification.send({
+			id,
+			...email('a-different-body'),
+		});
+		expect(outcome.status).toBe('sent');
+		expect(fake.requests.map((r) => r.body.subject)).toEqual([
+			'notify test: stored-first',
+			'notify test: stored-first',
+		]);
 	});
 
 	it('the last attempt failing moves the row to failed_notifications', async () => {
@@ -182,10 +198,11 @@ describe('service$notification.send', () => {
 			expect(first.status).toBe('pending');
 			const row = await rows.notification(id);
 			expect(row?.status).toBe('pending');
-			expect(row?.current_attempt).toBe(1);
+			expect(row?.current_attempt).toBe(0); // given back: not a real attempt
 			expect(await rows.failed(id)).toBeUndefined();
 			const [audit] = await rows.failures(id);
 			expect(audit?.reason).toStartWith('TimeoutError');
+			expect(audit?.attempt).toBe(1);
 
 			await until(() => fake.requests[0]?.status === 200);
 			const again = await service$notification.send({
@@ -214,7 +231,56 @@ describe('service$notification.send', () => {
 		expect(await rows.failed(id)).toBeUndefined();
 		const ok = await service$notification.send({ id, ...email('transient') });
 		expect(ok.status).toBe('sent');
-		expect((await rows.notification(id))?.current_attempt).toBe(3);
+		expect((await rows.notification(id))?.current_attempt).toBe(1);
+	});
+
+	it('transient outcomes never count: after five of them, a definite rejection still has its attempts', async () => {
+		const id = ulid.generate();
+		fake.next(
+			{ status: 503 },
+			{ status: 429, name: 'rate_limit_exceeded' },
+			{ status: 500 },
+			{ status: 502 },
+			{ status: 503 },
+			{ status: 422, name: 'validation_error' },
+		);
+		for (let i = 0; i < 5; i++) {
+			const outcome = await service$notification.send({
+				id,
+				...email('transient-then-definite'),
+				maxAttempts: 2,
+			});
+			expect(outcome.status).toBe('pending');
+		}
+		expect((await rows.notification(id))?.current_attempt).toBe(0);
+		const definite = await service$notification.send({
+			id,
+			...email('transient-then-definite'),
+		});
+		expect(definite.status).toBe('pending'); // attempt 1 of 2
+		expect((await rows.notification(id))?.current_attempt).toBe(1);
+		expect(await rows.failed(id)).toBeUndefined();
+	});
+
+	it('a refused API key (401, 403 invalid key) is kept pending, not failed — even with max_attempts 1', async () => {
+		const id = ulid.generate();
+		fake.next(
+			{ status: 401, name: 'restricted_api_key' },
+			{ status: 403, name: 'invalid_api_key' },
+		);
+		for (let i = 0; i < 2; i++) {
+			const outcome = await service$notification.send({
+				id,
+				...email('bad-key'),
+				maxAttempts: 1,
+			});
+			expect(outcome.status).toBe('pending');
+		}
+		expect(await rows.failed(id)).toBeUndefined();
+		expect((await rows.notification(id))?.current_attempt).toBe(0);
+		expect(
+			(await service$notification.send({ id, ...email('bad-key') })).status,
+		).toBe('sent');
 	});
 
 	it('two sends of one id at once: one email, ends sent, never also failed', async () => {

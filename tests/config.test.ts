@@ -6,6 +6,7 @@ const touched = [
 	'NOTIFICATION_RETRY_EVERY',
 	'NOTIFICATION_MAX_ATTEMPTS',
 	'PORT',
+	'NOTIFICATION_RETRY_BATCH',
 ];
 const saved = Object.fromEntries(touched.map((k) => [k, process.env[k]]));
 
@@ -25,9 +26,18 @@ describe('config — a bad value fails loudly, never a silent substitute', () =>
 		['NOTIFICATION_RETRY_EVERY', '0s', () => config.jobs.retry.every],
 		['NOTIFICATION_RETRY_EVERY', '5 minutes', () => config.jobs.retry.every],
 		['PORT', '70000', () => config.server.port],
+		['NOTIFICATION_RETRY_BATCH', '0', () => config.jobs.retry.batch],
 	])('%s=%s throws', (name, value, read) => {
 		process.env[name] = value;
 		expect(read).toThrow(name);
+	});
+
+	it('a retry interval a send could outlast throws (at least RESEND_TIMEOUT_MS + 1s)', () => {
+		process.env.RESEND_TIMEOUT_MS = '10000';
+		process.env.NOTIFICATION_RETRY_EVERY = '10s';
+		expect(() => config.jobs.retry.every).toThrow('RESEND_TIMEOUT_MS');
+		process.env.NOTIFICATION_RETRY_EVERY = '11s';
+		expect(config.jobs.retry.every).toBe('11s');
 	});
 
 	it('unset → the default; a valid value is used as given', () => {
