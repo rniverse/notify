@@ -1,2 +1,3 @@
 [test]
-preload = ["./tests/setup.ts"]
+# fake-resend first: it sets RESEND_BASE_URL before the Resend client exists.
+preload = ["./tests/fake-resend.ts", "./tests/setup.ts"]

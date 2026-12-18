@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'bun:test';
 import { enum$error } from '@enums/errors.enum';
-import { ulid } from '@rniverse/utils';
+import { ulid } from '@rniverse/utils/id';
 import { call, email, getApp, UNVERIFIED_FROM } from '../utils';
 
 describe('GET /api/notification/status/:id', () => {
@@ -28,7 +28,11 @@ describe('GET /api/notification/status/:id', () => {
 		expect(status).toBe(200);
 		expect(body.data.id).toBe(sent.body.data.id);
 		expect(body.data.status).toBe('sent');
-		expect(body.data.moved_at).toBeUndefined();
+		expect(Object.keys(body.data).sort()).toEqual([
+			'id',
+			'status',
+			'updated_at',
+		]);
 	});
 
 	it('a failed notification comes from failed_notifications', async () => {
@@ -46,6 +50,14 @@ describe('GET /api/notification/status/:id', () => {
 		);
 		expect(status).toBe(200);
 		expect(body.data.status).toBe('failed');
-		expect(body.data.moved_at).toBeTruthy();
+		// The same narrow fields as a sent one — never the payload (PII).
+		expect(Object.keys(body.data).sort()).toEqual([
+			'id',
+			'status',
+			'updated_at',
+		]);
+		expect(new Date(body.data.updated_at).getTime()).toBeGreaterThan(
+			Date.now() - 60_000,
+		);
 	});
 });

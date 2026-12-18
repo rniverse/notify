@@ -1,7 +1,7 @@
 import { send } from './orchestrator';
-import { submit } from './publish';
+import { reserve, submit } from './publish';
 
-export const service$notification = { send, submit };
+export const service$notification = { send, submit, reserve };
 
 export type {
 	NotificationChannel,

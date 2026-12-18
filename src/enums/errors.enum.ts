@@ -7,6 +7,11 @@ const list = [
 	['VALIDATION_FAILED', 'Validation failed', 422],
 	['INTERNAL_ERROR', 'Internal server error', 500],
 	['NOTIFICATION_SEND_FAILED', 'Failed to send notification', 502],
+	[
+		'IDEMPOTENCY_KEY_REUSED',
+		'Idempotency-Key was already used for a different notification',
+		409,
+	],
 ] as const;
 
 const { key, messages, codes, status, spec, AppError } = createErrorEnum(list);

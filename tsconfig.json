@@ -21,6 +21,7 @@
 			"@consumers/*": ["./src/consumers/*"],
 			"@db/*": ["./src/db/*"],
 			"@enums/*": ["./src/enums/*"],
+			"@jobs/*": ["./src/jobs/*"],
 			"@schema/*": ["./src/schema/*"],
 			"@services": ["./src/services"],
 			"@services/*": ["./src/services/*"],

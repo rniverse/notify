@@ -1,12 +1,19 @@
+import { sql } from '@rniverse/connectors/drizzle';
 import {
 	index,
 	integer,
 	jsonb,
 	pgTable,
+	timestamp as plain,
 	text,
-	timestamp,
 	uniqueIndex,
 } from '@rniverse/connectors/drizzle/pg-core';
+
+// Every timestamp is `timestamptz`: a point in time, independent of the
+// session's TimeZone. A plain `timestamp` took `now()` in the database's
+// local time while the app read and wrote it as UTC, so with a non-UTC
+// database a fresh row looked hours old (or hours in the future).
+const timestamp = (name: string) => plain(name, { withTimezone: true });
 
 // Shared shape between `notifications` and `failed_notifications` (spec §5)
 // — the latter is a terminal copy, not a status value on the former.
@@ -19,12 +26,22 @@ const notificationColumns = {
 	expires_at: timestamp('expires_at'), // null = never expires on time
 };
 
-export const notifications = pgTable('notifications', {
-	...notificationColumns,
-	status: text('status').notNull().default('pending'), // 'pending' | 'sent'
-	created_at: timestamp('created_at').defaultNow().notNull(),
-	updated_at: timestamp('updated_at').defaultNow().notNull(),
-});
+export const notifications = pgTable(
+	'notifications',
+	{
+		...notificationColumns,
+		status: text('status').notNull().default('pending'), // 'pending' | 'sent'
+		created_at: timestamp('created_at').defaultNow().notNull(),
+		updated_at: timestamp('updated_at').defaultNow().notNull(),
+	},
+	// The retry sweep's lookup: oldest pending rows first. Partial, so the
+	// ever-growing set of sent rows isn't in it.
+	(t) => [
+		index('notifications_pending_idx')
+			.on(t.updated_at)
+			.where(sql`${t.status} = 'pending'`),
+	],
+);
 
 export const failed_notifications = pgTable('failed_notifications', {
 	...notificationColumns,

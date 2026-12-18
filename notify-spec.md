@@ -80,6 +80,14 @@ every subsequent attempt. Without it, a message could still be sitting
 un-acked in Kafka while the cron is simultaneously retrying the same row
 from Postgres.
 
+"Regardless of outcome" means every outcome the message itself decides:
+sent, pending, failed, or rejected as poison — including data Postgres
+refuses to store (SQLSTATE class 22/54), which fails identically on every
+redelivery. The one exception is a genuine infrastructure error (Postgres
+unreachable, a connection dropped): the handler throws, the offset is not
+committed, and Kafka redelivers once the infrastructure is back — the
+message hasn't been handled at all yet, so nothing else owns it.
+
 **Idempotency** is anchored on one id, not on write ordering:
 `notification_id` is generated once, in the API layer (ULID, same
 convention as `aham`'s `users.id` etc.), before anything else happens. It
@@ -270,6 +278,13 @@ Two distinct layers, not one function called two ways:
   ```
   Call sites reference `enum$lock.keys.RETRY_CRON`, never a bare number.
 
+  **Revised:** advisory locks are database-wide, so sequential keys (`1n`,
+  `2n`) collide with any other app's first locks on the same database. Each
+  key is now derived from its namespaced name — the first 8 bytes of
+  `sha256("notify:<NAME>")` as a signed bigint (`lockKey()` in
+  `enums/lock.enum.ts`) — still no magic numbers, and stable across deploys
+  and reordering of the list.
+
   **No new connector work needed for this** — `@rniverse/connectors/postgres`'s
   `PostgresConnector.getInstance()` already returns a Drizzle instance whose
   `.transaction(async tx => { ... })` (postgres-js driver) pins the whole
@@ -310,7 +325,19 @@ report about the pipeline's own failures shouldn't loop back through it.
        to `failed_notifications` (exhausted). Either branch also inserts a
        `failures` audit row with the reason.
    - **Commit the Kafka offset after handling, unconditionally** — this is
-     the mechanism from §3, not optional.
+     the mechanism from §3, not optional (the one exception, an infra
+     error, is spelled out there).
+   - **The row is written before the provider is called**, not after:
+     `notification.send()` first upserts the row as `pending` with the
+     attempt counted, then dispatches. A notification Postgres can't store
+     therefore fails before anything is sent, and is rejected as poison —
+     not sent, then failed on the write, then redelivered and sent again.
+   - An async notification gets `NOTIFICATION_MAX_ATTEMPTS` attempts
+     (default 5) for definite provider rejections; transient outcomes don't
+     use one up (§11).
+   - The wire format carries `v: 1` (absent on older messages). Unknown keys
+     are dropped, so a newer producer's extra fields don't break this
+     consumer.
 
 **Kafka never blocks boot or sync/status.** The registry lists the
 `KafkaConnector` as `required: false`, and the registry connects an optional
@@ -355,7 +382,12 @@ plus `id`) before dispatch; on failure, recorded directly into
 `failed_notifications` (`max_attempts: 0` — "rejected before any attempt
 was made", distinct from a row that tried and ran out of attempts) plus a
 `failures` row with the parse/validation reason, `channel: 'unknown'` if
-none could be read off the payload. The offset still commits — same
+none could be read off the payload. The payload kept is the raw body as one
+string (`{ raw, length, truncated }`, first 64 KiB), never the parsed value,
+so nesting can't make the record itself fail; if Postgres still refuses it,
+a record without the body is written, and the rejection never throws for
+bad data. Only a 22/54 error from a write made *before* the dispatch counts
+as poison; the same error after it is rethrown like an outage. The offset still commits — same
 "never rethrow for something that can't self-resolve" principle as above.
 
 ## 9. Send flow — sync
@@ -363,7 +395,12 @@ none could be read off the payload. The offset still commits — same
 `POST /api/notification/send/sync` (§13): generate `notification_id`, call
 `notification.send(notification, opts)` (§7) immediately, inline, no Kafka
 involved — same bookkeeping as §8's consumer path, just triggered directly
-by the request instead of by a Kafka message. With `max_attempts` defaulting
+by the request instead of by a Kafka message. A sync send always gets
+`max_attempts: 1`. A **transient** outcome — the provider timed out, answered
+429 or 5xx, or the network failed — is not an answer: the email may even
+have gone out. The row stays `pending` for the retry cron under the same id
+and the caller gets **202** `{ ok: true, data: { status: 'pending', id } }`,
+not a 502 that would invite a resend under a new id. With `max_attempts` defaulting
 to `1`, a sync failure normally lands directly in `failed_notifications`,
 not `pending`.
 
@@ -397,6 +434,33 @@ attempt/expiry logic as the consumer (§8) — one shared function, not
 reimplemented twice, since it's the one place the "expired vs
 attempts-exhausted" rule lives — and calls `notification.send()` (§7)
 directly, bypassing Kafka entirely.
+**How a sweep runs (revised):** it claims up to `NOTIFICATION_RETRY_BATCH`
+(default 100) due rows (`pending`, not touched for a full interval by the
+database's clock) in one short transaction — advisory lock, `SELECT … FOR
+UPDATE SKIP LOCKED`, and `updated_at` set to the claim's time so no other
+sweep takes them for an interval — and commits before sending anything.
+Just before each send the row is taken again, only if it still carries that
+claim (`UPDATE … WHERE updated_at = <claim>`): a batch that outlasts the
+interval is shared with another instance's sweep, never sent twice. The
+interval must exceed `RESEND_TIMEOUT_MS` (+1s), so a row being sent is never
+due elsewhere. On stop, no further send starts and the claimed rows not yet
+reached are released (due again at once); sends then happen outside any
+transaction, one row at a time, `NOTIFICATION_RETRY_GAP_MS` apart (default
+500 ms — Resend allows ~2 req/s). A 429 ends the sweep early. A row that
+throws is logged and left for the next sweep; a row that can't be sent at
+all (unknown channel, a payload that no longer validates) is moved to
+`failed_notifications`.
+
+**Transient vs definite failures:** a timeout, 429, 5xx, network failure, a
+409 `concurrent_idempotent_requests` or a refused API key (401, 403
+`invalid_api_key` — logged at error level) keeps the row `pending` without
+using an attempt up (the attempt `claim` counted is given back). Only a definite rejection (any other 4xx) counts against
+`max_attempts`. What bounds the transient case is the idempotency window:
+Resend keeps an idempotency key for 24 h, so a row older than 23 h (or past
+`expires_at`) is moved to `failed_notifications` before it is sent, never
+sent again under a key Resend no longer remembers. Expiry is checked before
+every send, not only after a failure.
+
 Exactly one attempt per row per cron run — never loop attempts within a
 single run. Success → `sent`. Failure → same branch as §8 (back to
 `pending` with incremented attempt, or moved to `failed_notifications`),
@@ -432,6 +496,32 @@ Every route lives under `/api` (`createAPI()` in `api/index.ts`,
 this section**, which had no prefix. Matches `aham`'s `/api` prefix;
 `aham`'s `service$notify.send()` calls `/api/notification/send/sync`
 accordingly.
+
+**Idempotency-Key (added):** both send routes accept an optional
+`Idempotency-Key` header (1–255 printable ASCII characters). The
+notification id is then derived from it (`ik_` + 40 hex chars of its
+SHA-256) instead of a fresh ULID, so a client retrying after a timeout or a
+lost response names the same notification: a sent one answers `sent` again
+without a second send, a pending one is retried under the same provider
+key. The same key with a different body is refused with 409
+`IDEMPOTENCY_KEY_REUSED`. The key's pending row is written before the
+publish or the send, so this holds while the first request is still in
+Kafka too, and `notification.send()` always dispatches the stored row's
+payload, never the caller's. An async replay answers the notification's
+state: `accepted` (pending), `sent` or `failed`.
+
+**expiresAt (added):** both send routes take an optional `expiresAt` (RFC
+3339). It becomes `expires_at` on the row (and travels in the Kafka message),
+and past it the notification is failed instead of sent — checked before
+every send, including the retry sweep's.
+
+**Status (revised):** answers `{ id, status, updated_at }` whichever table
+the row is in — never the payload (recipients, content).
+
+**Input limits (added):** 1–50 recipients, each at most 320 characters;
+subject 1–998 characters, one line; `from` one line, at most 320; html
+1–1,000,000 characters; no NUL or unpaired surrogate anywhere (Postgres
+can't store them). Anything else is a 422.
 
 Response envelope otherwise reuses `aham`'s `{ ok: true, data }` /
 `{ ok: false, error: { code, message } }` shape.
@@ -516,6 +606,17 @@ Env vars needed, mirroring `aham`'s "one file (`config.ts`) reads
     handler wired up (or vice versa) is a compile error, not a silent
     runtime skip. Verified: deliberately breaking this mapping during
     development did produce a real `tsc` error, not just a claim.
+- Numeric and duration settings fail boot when set to something malformed or
+  out of range — never silently clamped or replaced by the default:
+  `PORT`, `RESEND_TIMEOUT_MS` (1000–60000, default 10000),
+  `NOTIFICATION_MAX_ATTEMPTS` (1–100, default 5, async only — §8, §9),
+  `NOTIFICATION_RETRY_EVERY` (≥ `RESEND_TIMEOUT_MS` + 1s),
+  `NOTIFICATION_RETRY_BATCH` (1–1000, default 100, §11),
+  `NOTIFICATION_RETRY_GAP_MS` (0–60000, default 500, §11), `KAFKA_RECOVER_EVERY` (≥ 1s),
+  `KAFKA_PUBLISH_TIMEOUT_MS` (100–60000, default 5000: how long an async
+  request waits for the broker before falling back to the pending row),
+  `NOTIFICATION_METRICS_CRON_HOUR` (0–23; read but nothing schedules it
+  yet, §12).
 - `RESEND_API_KEY` — present. `RESEND_FROM_EMAIL` — **done**, defaults to
   `no-reply@notifications.rniverse.com` (a real branded sender, not
   Resend's `onboarding@resend.dev` sandbox default `aham` used to use for
@@ -596,16 +697,25 @@ tests/consumers/notifications.consumer.test.ts — poison-message guard, called 
   `KAFKA_BOOTSTRAP_SERVERS` there with `KAFKA_SECURITY_PROTOCOL=PLAINTEXT`,
   topic and group `notify-test`. Async tests wait for the consumer group to be
   `Stable` before publishing (a new group starts at the latest offset).
-- Resend: the **real API** with the key from `.env`, sending only to
-  Resend's test inboxes (`delivered+<label>@resend.dev` — resend.com/docs/
-  dashboard/emails/send-test-emails); these count against the account quota.
-  The provider-failure path is real too: a `from` on an unverified domain
-  (`example.com`) gets Resend's 403 — the Resend SDK prints that error to the
-  console, expected output. Sends are spaced ~600 ms apart (Resend allows
-  ~2 req/s; a 429 would read as a provider failure) by a pass-through spy on
-  `service$email.send`, which also counts calls.
+- Resend: **never the real API.** `tests/fake-resend.ts` (preloaded before
+  anything creates the Resend client) starts an in-process stand-in for
+  `POST /emails` on a free port and points `RESEND_BASE_URL` at it. It
+  honours `Idempotency-Key` like Resend (a repeated key replays the first
+  answer; a key still in flight gets 409 `concurrent_idempotent_requests`),
+  rejects senders on `example.com` with 403 (the Resend SDK prints that
+  error to the console — expected output), records every request (tests
+  assert the header and count sends) and can be scripted (`fake.next(...)`:
+  a delay, a 429, a 5xx). A pass-through spy on `service$email.send` also
+  counts provider calls.
 
-29 tests. Each rule below was checked by breaking it on purpose and seeing a
+The list above predates the hardening pass, which added tests for: the
+poison message (NUL) through `onEachMessage`, timeouts as unknown outcomes,
+429/5xx retries, the same-id race, the retry sweep (pacing, 429 stop,
+per-row errors, claiming outside a send, the advisory lock, a non-UTC
+session), `Idempotency-Key`, input limits, the narrow status response,
+config validation and the lock keys.
+
+29 tests (at the time). Each rule below was checked by breaking it on purpose and seeing a
 test fail: publish ignoring the producer state, expiry ignored, the
 already-sent skip removed, a later call's attempt terms winning, the
 empty-message guard.
@@ -678,5 +788,6 @@ crash-looping the consumer, a deliberate sync-failure correctly producing
   producer/consumer factories went into `createRegistry` first, then out
   again: they're declared in the `KafkaConnector`'s config now, §8.)
 
-**Not built yet:** the retry and metrics crons (§11, §12) — still next, not
-blocked on anything (they don't need Kafka at all, per §7/§11/§12).
+**Not built yet:** the metrics cron (§12) — not blocked on anything (it
+doesn't need Kafka, per §7/§12). The retry cron (§11) is built
+(`jobs/retry.job.ts`, started only when run directly — `src/index.ts`).
