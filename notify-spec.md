@@ -382,7 +382,12 @@ plus `id`) before dispatch; on failure, recorded directly into
 `failed_notifications` (`max_attempts: 0` — "rejected before any attempt
 was made", distinct from a row that tried and ran out of attempts) plus a
 `failures` row with the parse/validation reason, `channel: 'unknown'` if
-none could be read off the payload. The offset still commits — same
+none could be read off the payload. The payload kept is the raw body as one
+string (`{ raw, length, truncated }`, first 64 KiB), never the parsed value,
+so nesting can't make the record itself fail; if Postgres still refuses it,
+a record without the body is written, and the rejection never throws for
+bad data. Only a 22/54 error from a write made *before* the dispatch counts
+as poison; the same error after it is rethrown like an outage. The offset still commits — same
 "never rethrow for something that can't self-resolve" principle as above.
 
 ## 9. Send flow — sync
@@ -429,20 +434,27 @@ attempt/expiry logic as the consumer (§8) — one shared function, not
 reimplemented twice, since it's the one place the "expired vs
 attempts-exhausted" rule lives — and calls `notification.send()` (§7)
 directly, bypassing Kafka entirely.
-**How a sweep runs (revised):** it claims up to 100 due rows (`pending`, not
-touched for a full interval by the database's clock) in one short
-transaction — advisory lock, `SELECT … FOR UPDATE SKIP LOCKED`, and
-`updated_at` bumped to `now()` so no other sweep takes them meanwhile — and
-commits before sending anything; sends then happen outside any
+**How a sweep runs (revised):** it claims up to `NOTIFICATION_RETRY_BATCH`
+(default 100) due rows (`pending`, not touched for a full interval by the
+database's clock) in one short transaction — advisory lock, `SELECT … FOR
+UPDATE SKIP LOCKED`, and `updated_at` set to the claim's time so no other
+sweep takes them for an interval — and commits before sending anything.
+Just before each send the row is taken again, only if it still carries that
+claim (`UPDATE … WHERE updated_at = <claim>`): a batch that outlasts the
+interval is shared with another instance's sweep, never sent twice. The
+interval must exceed `RESEND_TIMEOUT_MS` (+1s), so a row being sent is never
+due elsewhere. On stop, no further send starts and the claimed rows not yet
+reached are released (due again at once); sends then happen outside any
 transaction, one row at a time, `NOTIFICATION_RETRY_GAP_MS` apart (default
 500 ms — Resend allows ~2 req/s). A 429 ends the sweep early. A row that
 throws is logged and left for the next sweep; a row that can't be sent at
 all (unknown channel, a payload that no longer validates) is moved to
 `failed_notifications`.
 
-**Transient vs definite failures:** a timeout, 429, 5xx, network failure or a
-409 `concurrent_idempotent_requests` keeps the row `pending` without using
-an attempt up. Only a definite rejection (any other 4xx) counts against
+**Transient vs definite failures:** a timeout, 429, 5xx, network failure, a
+409 `concurrent_idempotent_requests` or a refused API key (401, 403
+`invalid_api_key` — logged at error level) keeps the row `pending` without
+using an attempt up (the attempt `claim` counted is given back). Only a definite rejection (any other 4xx) counts against
 `max_attempts`. What bounds the transient case is the idempotency window:
 Resend keeps an idempotency key for 24 h, so a row older than 23 h (or past
 `expires_at`) is moved to `failed_notifications` before it is sent, never
@@ -492,7 +504,16 @@ SHA-256) instead of a fresh ULID, so a client retrying after a timeout or a
 lost response names the same notification: a sent one answers `sent` again
 without a second send, a pending one is retried under the same provider
 key. The same key with a different body is refused with 409
-`IDEMPOTENCY_KEY_REUSED`.
+`IDEMPOTENCY_KEY_REUSED`. The key's pending row is written before the
+publish or the send, so this holds while the first request is still in
+Kafka too, and `notification.send()` always dispatches the stored row's
+payload, never the caller's. An async replay answers the notification's
+state: `accepted` (pending), `sent` or `failed`.
+
+**expiresAt (added):** both send routes take an optional `expiresAt` (RFC
+3339). It becomes `expires_at` on the row (and travels in the Kafka message),
+and past it the notification is failed instead of sent — checked before
+every send, including the retry sweep's.
 
 **Status (revised):** answers `{ id, status, updated_at }` whichever table
 the row is in — never the payload (recipients, content).
@@ -589,8 +610,9 @@ Env vars needed, mirroring `aham`'s "one file (`config.ts`) reads
   out of range — never silently clamped or replaced by the default:
   `PORT`, `RESEND_TIMEOUT_MS` (1000–60000, default 10000),
   `NOTIFICATION_MAX_ATTEMPTS` (1–100, default 5, async only — §8, §9),
-  `NOTIFICATION_RETRY_EVERY` (≥ 1s), `NOTIFICATION_RETRY_GAP_MS` (0–60000,
-  default 500, §11), `KAFKA_RECOVER_EVERY` (≥ 1s),
+  `NOTIFICATION_RETRY_EVERY` (≥ `RESEND_TIMEOUT_MS` + 1s),
+  `NOTIFICATION_RETRY_BATCH` (1–1000, default 100, §11),
+  `NOTIFICATION_RETRY_GAP_MS` (0–60000, default 500, §11), `KAFKA_RECOVER_EVERY` (≥ 1s),
   `KAFKA_PUBLISH_TIMEOUT_MS` (100–60000, default 5000: how long an async
   request waits for the broker before falling back to the pending row),
   `NOTIFICATION_METRICS_CRON_HOUR` (0–23; read but nothing schedules it
