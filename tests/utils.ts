@@ -69,11 +69,11 @@ const GAP_MS = 600;
 let last = 0;
 const send = service$email.send;
 export const resend = spyOn(service$email, 'send').mockImplementation(
-	async (payload) => {
+	async (payload, idempotencyKey) => {
 		const wait = last + GAP_MS - Date.now();
 		if (wait > 0) await sleep(wait);
 		last = Date.now();
-		return send(payload);
+		return send(payload, idempotencyKey);
 	},
 );
 

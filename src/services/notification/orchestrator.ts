@@ -29,6 +29,20 @@ export async function send(
 		.where(eq(notifications.id, id))
 		.limit(1);
 
+	// Already given up on: a redelivered message must not send it again (and
+	// its insert into failed_notifications would hit the primary key).
+	if (!existing) {
+		const [failed] = await client
+			.select({ id: failed_notifications.id })
+			.from(failed_notifications)
+			.where(eq(failed_notifications.id, id))
+			.limit(1);
+		if (failed) {
+			log.info({ id }, 'notification.send: already failed, skipping');
+			return { status: 'failed', id };
+		}
+	}
+
 	// Cheap skip, not the correctness mechanism — that's the provider
 	// idempotency key below (spec §3).
 	if (existing?.status === 'sent') {
@@ -41,7 +55,7 @@ export async function send(
 	const expires_at = existing?.expires_at ?? notification.expiresAt ?? null;
 
 	const dispatchStartedAt = Date.now();
-	const result = await dispatch(channel, payload);
+	const result = await dispatch(channel, payload, id);
 	const dispatchMs = Date.now() - dispatchStartedAt;
 
 	if (result.ok) {
@@ -80,17 +94,21 @@ export async function send(
 
 	if (exhausted) {
 		await client.transaction(async (tx) => {
-			await tx.insert(failed_notifications).values({
-				id,
-				channel,
-				payload,
-				status: 'failed',
-				current_attempt,
-				max_attempts,
-				expires_at,
-				created_at: existing?.created_at ?? new Date(),
-				updated_at: new Date(),
-			});
+			await tx
+				.insert(failed_notifications)
+				.values({
+					id,
+					channel,
+					payload,
+					status: 'failed',
+					current_attempt,
+					max_attempts,
+					expires_at,
+					created_at: existing?.created_at ?? new Date(),
+					updated_at: new Date(),
+				})
+				// Two deliveries racing past the check above both land here.
+				.onConflictDoNothing({ target: failed_notifications.id });
 			await tx.delete(notifications).where(eq(notifications.id, id));
 		});
 		log.error(

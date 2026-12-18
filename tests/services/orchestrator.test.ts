@@ -1,4 +1,6 @@
 import { describe, expect, it } from 'bun:test';
+import { pg } from '@connections';
+import { failed_notifications } from '@db/schema';
 import { ulid } from '@rniverse/utils';
 import { service$notification } from '@services';
 import { email, getApp, resend, rows, UNVERIFIED_FROM } from '../utils';
@@ -15,6 +17,25 @@ describe('service$notification.send', () => {
 		const calls = resend.mock.calls.length;
 		const again = await service$notification.send({ id, ...email('dup') });
 		expect(again).toEqual({ status: 'sent', id });
+		expect(resend.mock.calls.length).toBe(calls);
+	});
+
+	it('a redelivered id that already failed for good is skipped, not resent', async () => {
+		await getApp();
+		const id = ulid.generate();
+		const { channel, payload } = email('given-up');
+		await pg().insert(failed_notifications).values({
+			id,
+			channel,
+			payload,
+			current_attempt: 1,
+			max_attempts: 1,
+			created_at: new Date(),
+			updated_at: new Date(),
+		});
+		const calls = resend.mock.calls.length;
+		const again = await service$notification.send({ id, channel, payload });
+		expect(again).toEqual({ status: 'failed', id });
 		expect(resend.mock.calls.length).toBe(calls);
 	});
 

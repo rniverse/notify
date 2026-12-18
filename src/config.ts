@@ -64,6 +64,14 @@ export const config = Object.freeze({
 				'no-reply@notifications.rniverse.com',
 			);
 		},
+		/** Per-send timeout (ms). A timed-out send is safe to retry: it carries an idempotency key. */
+		get timeoutMs() {
+			return boundedParseInt(process.env.RESEND_TIMEOUT_MS, {
+				min: 1_000,
+				max: 60_000,
+				fallback: 10_000,
+			});
+		},
 	},
 
 	// One entry per scheduled job (spec §7 lock keys: RETRY_CRON,
