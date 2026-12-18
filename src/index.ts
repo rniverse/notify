@@ -1,6 +1,6 @@
 import { createAPI } from '@api';
 import { config } from '@config';
-import { connections } from '@connections';
+import { connections, kafka } from '@connections';
 import { consumers } from '@consumers';
 import { BOOTSTRAP_ERRORS } from '@enums/errors.enum';
 import { job$retry } from '@jobs/retry.job';
@@ -24,14 +24,20 @@ export { listen };
 // The retry job starts only here, not in init(), so tests drive `sweep()`
 // themselves instead of racing a timer.
 if (import.meta.main) {
-	let stopRetry: (() => void) | undefined;
+	let stopRetry: (() => Promise<void>) | undefined;
 	const start = async () => {
 		const app = await init();
 		stopRetry = job$retry.start();
 		return app;
 	};
 	boot(start, config.server, async () => {
-		stopRetry?.();
+		// Nothing may still be using Postgres when it closes: let a sweep in
+		// progress finish, stop consuming (kafkajs waits for the message in
+		// hand), wait for any handler still running, then close everything.
+		// (Stopping the HTTP server first is the shared bootstrap's part.)
+		await stopRetry?.();
+		await kafka.close();
+		await consumers.drain();
 		await connections().close();
 	});
 }

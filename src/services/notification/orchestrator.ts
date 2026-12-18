@@ -1,15 +1,160 @@
 import { pg } from '@connections';
 import { failed_notifications, failures, notifications } from '@db/schema';
-import { eq } from '@rniverse/connectors/drizzle';
-import { reasonOf } from '@rniverse/shared/error';
+import { and, eq, ne, sql } from '@rniverse/connectors/drizzle';
 import { ulid } from '@rniverse/utils/id';
 import { log } from '@rniverse/utils/logger';
-import type { NotificationInput, SendOpts, SendOutcome } from '@schema/types';
+import type {
+	NotificationInput,
+	SendOpts,
+	SendOutcome,
+	SendSource,
+} from '@schema/types';
+import { scrub } from '@utils/text';
 import { dispatch } from './dispatch';
+
+/**
+ * How long after a notification is created it may still be sent. Resend keeps
+ * an idempotency key for 24 hours; a send after that under the same key could
+ * deliver a second copy of an email whose first attempt timed out. An hour's
+ * margin covers clock skew and a slow sweep.
+ */
+export const IDEMPOTENCY_WINDOW_MS = 23 * 60 * 60 * 1000;
+
+type Row = typeof notifications.$inferSelect;
 
 function isExpired(expiresAt: Date | null): boolean {
 	return expiresAt !== null && expiresAt < new Date();
 }
+
+function pastWindow(createdAt: Date): boolean {
+	return Date.now() - createdAt.getTime() > IDEMPOTENCY_WINDOW_MS;
+}
+
+/**
+ * The writes `send` makes, one transaction each. Exported (as an object) so
+ * tests can make one of them fail.
+ */
+export const store = {
+	/**
+	 * Record an attempt before it is made: insert the row as pending with
+	 * attempt 1, or count one more attempt on the existing row. Returns the
+	 * row, or `undefined` when it is already `sent` (never overwritten).
+	 * Written first so that a notification Postgres can't store fails here,
+	 * before anything was sent — not after, where every redelivery would
+	 * send it again.
+	 */
+	async claim(
+		notification: NotificationInput,
+		terms: { max_attempts: number; expires_at: Date | null },
+	): Promise<Row | undefined> {
+		const { id, channel, payload } = notification;
+		const [row] = await pg()
+			.insert(notifications)
+			.values({
+				id,
+				channel,
+				payload,
+				status: 'pending',
+				current_attempt: 1,
+				...terms,
+			})
+			.onConflictDoUpdate({
+				target: notifications.id,
+				set: {
+					current_attempt: sql`${notifications.current_attempt} + 1`,
+					updated_at: sql`now()`,
+				},
+				setWhere: ne(notifications.status, 'sent'),
+			})
+			.returning();
+		return row;
+	},
+
+	/** Mark sent. An upsert, so it holds even if the row went missing meanwhile. */
+	async sent(row: Row): Promise<void> {
+		await pg()
+			.insert(notifications)
+			.values({ ...row, status: 'sent', updated_at: new Date() })
+			.onConflictDoUpdate({
+				target: notifications.id,
+				set: { status: 'sent', updated_at: sql`now()` },
+			});
+	},
+
+	/**
+	 * Keep it pending for the sweep, with the failure audited in the same
+	 * transaction. Returns false when the row turned out to be `sent` (a
+	 * concurrent send under the same id won) — that is left alone.
+	 */
+	async retry(
+		row: Row,
+		failure: { reason: string; source: SendSource },
+	): Promise<boolean> {
+		return pg().transaction(async (tx) => {
+			await tx.insert(failures).values({
+				id: ulid.generate(),
+				notification_id: row.id,
+				reason: scrub(failure.reason),
+				attempt: row.current_attempt,
+				source: failure.source,
+			});
+			const updated = await tx
+				.update(notifications)
+				.set({ status: 'pending', updated_at: sql`now()` })
+				.where(
+					and(eq(notifications.id, row.id), ne(notifications.status, 'sent')),
+				)
+				.returning({ id: notifications.id });
+			return updated.length > 0;
+		});
+	},
+
+	/**
+	 * Move to failed_notifications (terminal), with the failure audited — one
+	 * transaction. `row` is what to record when no notifications row exists.
+	 * Returns false, changing nothing, when the row is `sent`.
+	 */
+	async fail(
+		row: Row,
+		failure: { reason: string; source: SendSource },
+	): Promise<boolean> {
+		return pg().transaction(async (tx) => {
+			const [current] = await tx
+				.select()
+				.from(notifications)
+				.where(eq(notifications.id, row.id))
+				.for('update');
+			if (current?.status === 'sent') return false;
+			const moved = current ?? row;
+			await tx.insert(failures).values({
+				id: ulid.generate(),
+				notification_id: row.id,
+				reason: scrub(failure.reason),
+				attempt: moved.current_attempt,
+				source: failure.source,
+			});
+			await tx
+				.insert(failed_notifications)
+				.values({
+					id: moved.id,
+					channel: moved.channel,
+					payload: moved.payload,
+					status: 'failed',
+					current_attempt: moved.current_attempt,
+					max_attempts: moved.max_attempts,
+					expires_at: moved.expires_at,
+					created_at: moved.created_at,
+					updated_at: new Date(),
+				})
+				// Two deliveries racing past the check in `send` both land here.
+				.onConflictDoNothing({ target: failed_notifications.id });
+			if (current) {
+				await tx.delete(notifications).where(eq(notifications.id, row.id));
+			}
+			return true;
+		});
+	},
+};
 
 // Orchestration layer (spec §7) — the only thing consumer, retry cron, and
 // the sync API call. Dispatches by channel, wires `id` through as the
@@ -30,8 +175,14 @@ export async function send(
 		.where(eq(notifications.id, id))
 		.limit(1);
 
-	// Already given up on: a redelivered message must not send it again (and
-	// its insert into failed_notifications would hit the primary key).
+	// Cheap skip, not the correctness mechanism — that's the provider
+	// idempotency key (spec §3).
+	if (existing?.status === 'sent') {
+		log.info({ id }, 'notification.send: already sent, skipping');
+		return { status: 'sent', id };
+	}
+
+	// Already given up on: a redelivered message must not send it again.
 	if (!existing) {
 		const [failed] = await client
 			.select({ id: failed_notifications.id })
@@ -44,99 +195,86 @@ export async function send(
 		}
 	}
 
-	// Cheap skip, not the correctness mechanism — that's the provider
-	// idempotency key below (spec §3).
-	if (existing?.status === 'sent') {
-		log.info({ id }, 'notification.send: already sent, skipping');
-		return { status: 'sent', id };
+	const terms = {
+		max_attempts: existing?.max_attempts ?? notification.maxAttempts ?? 1,
+		expires_at: existing?.expires_at ?? notification.expiresAt ?? null,
+	};
+
+	// Checked before sending, not only after a failure: past its expiry, or
+	// past the window its idempotency key protects it for, it must not go out.
+	const createdAt = existing?.created_at ?? new Date();
+	const stale = isExpired(terms.expires_at)
+		? 'expired before it could be sent'
+		: pastWindow(createdAt)
+			? 'idempotency window passed before it could be sent'
+			: undefined;
+	if (stale) {
+		const row: Row = existing ?? {
+			id,
+			channel,
+			payload,
+			status: 'pending',
+			current_attempt: 0,
+			...terms,
+			created_at: createdAt,
+			updated_at: createdAt,
+		};
+		if (!(await store.fail(row, { reason: stale, source }))) {
+			return { status: 'sent', id };
+		}
+		log.error({ id, channel, reason: stale }, 'notification.send: not sent');
+		return { status: 'failed', id };
 	}
 
-	const current_attempt = (existing?.current_attempt ?? 0) + 1;
-	const max_attempts = existing?.max_attempts ?? notification.maxAttempts ?? 1;
-	const expires_at = existing?.expires_at ?? notification.expiresAt ?? null;
+	const row = await store.claim(notification, terms);
+	if (!row) {
+		log.info({ id }, 'notification.send: sent meanwhile, skipping');
+		return { status: 'sent', id };
+	}
 
 	const dispatchStartedAt = Date.now();
 	const result = await dispatch(channel, payload, id);
 	const dispatchMs = Date.now() - dispatchStartedAt;
+	const attempt = row.current_attempt;
 
 	if (result.ok) {
-		await client
-			.insert(notifications)
-			.values({
-				id,
-				channel,
-				payload,
-				status: 'sent',
-				current_attempt,
-				max_attempts,
-				expires_at,
-			})
-			.onConflictDoUpdate({
-				target: notifications.id,
-				set: { status: 'sent', current_attempt, updated_at: new Date() },
-			});
-		log.info(
-			{ id, channel, attempt: current_attempt, dispatchMs },
-			'notification.send: sent',
-		);
+		await store.sent(row);
+		log.info({ id, channel, attempt, dispatchMs }, 'notification.send: sent');
 		return { status: 'sent', id };
 	}
 
-	const reason = reasonOf(result.error);
-	await client.insert(failures).values({
-		id: ulid.generate(),
-		notification_id: id,
-		reason,
-		attempt: current_attempt,
-		source,
-	});
-
-	const exhausted = current_attempt >= max_attempts || isExpired(expires_at);
+	const { reason, retryable, rateLimited } = result.error;
+	// A transient outcome (timeout, 429, 5xx, network) uses no attempt up:
+	// the email may even have gone out. It stays pending until the
+	// idempotency window ends. Only a definite rejection counts.
+	const exhausted =
+		!retryable && (attempt >= row.max_attempts || isExpired(row.expires_at));
 
 	if (exhausted) {
-		await client.transaction(async (tx) => {
-			await tx
-				.insert(failed_notifications)
-				.values({
-					id,
-					channel,
-					payload,
-					status: 'failed',
-					current_attempt,
-					max_attempts,
-					expires_at,
-					created_at: existing?.created_at ?? new Date(),
-					updated_at: new Date(),
-				})
-				// Two deliveries racing past the check above both land here.
-				.onConflictDoNothing({ target: failed_notifications.id });
-			await tx.delete(notifications).where(eq(notifications.id, id));
-		});
+		if (!(await store.fail(row, { reason, source }))) {
+			return { status: 'sent', id };
+		}
 		log.error(
-			{ id, channel, attempt: current_attempt, dispatchMs, reason },
+			{ id, channel, attempt, dispatchMs, reason },
 			'notification.send: failed, exhausted — moved to failed_notifications',
 		);
 		return { status: 'failed', id };
 	}
 
-	await client
-		.insert(notifications)
-		.values({
+	if (!(await store.retry(row, { reason, source }))) {
+		return { status: 'sent', id };
+	}
+	log.warn(
+		{
 			id,
 			channel,
-			payload,
-			status: 'pending',
-			current_attempt,
-			max_attempts,
-			expires_at,
-		})
-		.onConflictDoUpdate({
-			target: notifications.id,
-			set: { status: 'pending', current_attempt, updated_at: new Date() },
-		});
-	log.warn(
-		{ id, channel, attempt: current_attempt, max_attempts, dispatchMs, reason },
-		'notification.send: failed, will retry',
+			attempt,
+			max_attempts: row.max_attempts,
+			retryable,
+			dispatchMs,
+			reason,
+		},
+		'notification.send: not sent, will retry',
 	);
-	return { status: 'failed', id };
+	return { status: 'pending', id, ...(rateLimited ? { rateLimited } : {}) };
 }

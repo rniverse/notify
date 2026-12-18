@@ -13,6 +13,28 @@ type EachMessageHandler = (payload: EachMessagePayload) => Promise<void>;
 // runtime skip.
 const subscribers: Record<ConsumerKey, EachMessageHandler> = { notifications };
 
+// Messages being handled right now, so shutdown can wait for them before it
+// closes Postgres under them.
+const inflight = new Set<Promise<void>>();
+
+function tracked(handler: EachMessageHandler): EachMessageHandler {
+	return (payload) => {
+		const work = handler(payload);
+		const entry = work.then(
+			() => {},
+			() => {},
+		);
+		inflight.add(entry);
+		void entry.finally(() => inflight.delete(entry));
+		return work;
+	};
+}
+
+/** Resolves once every message being handled now has been handled. */
+async function drain(): Promise<void> {
+	while (inflight.size) await Promise.all(inflight);
+}
+
 /**
  * Subscribe + run each consumer whenever a new kafkajs consumer connects —
  * the first time, and after a fresh reconnect. A kafkajs crash-restart keeps
@@ -41,10 +63,10 @@ function attach(): void {
 							),
 					},
 				});
-				await consumer.run({ eachMessage: subscribers[key] });
+				await consumer.run({ eachMessage: tracked(subscribers[key]) });
 			},
 		});
 	}
 }
 
-export const consumers = { subscribers, attach };
+export const consumers = { subscribers, attach, drain };

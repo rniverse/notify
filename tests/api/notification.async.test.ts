@@ -2,6 +2,7 @@ import { describe, expect, it, spyOn } from 'bun:test';
 import { config } from '@config';
 import { kafka } from '@connections';
 import { enum$error } from '@enums/errors.enum';
+import { service$notification } from '@services';
 import { call, email, getApp, kafkaReady, rows, until } from '../utils';
 
 const ASYNC = '/api/notification/send/async';
@@ -24,7 +25,58 @@ describe('POST /api/notification/send/async', () => {
 		});
 		const row = await rows.notification(id);
 		expect(row?.current_attempt).toBe(1);
+		expect(row?.max_attempts).toBe(config.notification.maxAttempts);
 		expect(await rows.failures(id)).toHaveLength(0);
+	}, 60_000);
+
+	it('publishes a versioned message, and a slow broker never holds the request: pending row instead', async () => {
+		const app = await getApp();
+		await kafkaReady();
+		process.env.KAFKA_PUBLISH_TIMEOUT_MS = '200';
+		const send = spyOn(producer().getInstance(), 'send').mockImplementationOnce(
+			() => new Promise(() => {}), // the broker never acknowledges
+		);
+		try {
+			const started = Date.now();
+			const { status, body } = await call(app, 'POST', ASYNC, {
+				body: email('async-slow'),
+			});
+			expect(status).toBe(200);
+			expect(Date.now() - started).toBeLessThan(2_000);
+			const sent = send.mock.calls[0]?.[0];
+			const value = JSON.parse(String(sent?.messages[0]?.value));
+			expect(value).toMatchObject({ v: 1, id: body.data.id, channel: 'email' });
+			const row = await rows.notification(body.data.id);
+			expect(row?.status).toBe('pending');
+			expect(row?.max_attempts).toBe(config.notification.maxAttempts);
+		} finally {
+			send.mockRestore();
+			delete process.env.KAFKA_PUBLISH_TIMEOUT_MS;
+		}
+	}, 60_000);
+
+	it('a replay with the same Idempotency-Key is the same notification, submitted once', async () => {
+		const app = await getApp();
+		kafka.breaker.open({ ms: 60_000 }); // fallback rows: the first is visible at once
+		const submit = spyOn(service$notification, 'submit');
+		try {
+			const headers = { 'idempotency-key': 'async-replay-1' };
+			const first = await call(app, 'POST', ASYNC, {
+				body: email('async-replay'),
+				headers,
+			});
+			const again = await call(app, 'POST', ASYNC, {
+				body: email('async-replay'),
+				headers,
+			});
+			expect(again.status).toBe(200);
+			expect(again.body.data).toEqual(first.body.data);
+			expect(submit).toHaveBeenCalledTimes(1);
+		} finally {
+			submit.mockRestore();
+			kafka.breaker.reset();
+			await kafka.health();
+		}
 	}, 60_000);
 
 	it('Kafka down → accepted anyway, written as a pending row right away', async () => {

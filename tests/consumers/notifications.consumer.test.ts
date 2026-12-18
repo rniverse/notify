@@ -1,8 +1,12 @@
-import { describe, expect, it } from 'bun:test';
+import { describe, expect, it, spyOn } from 'bun:test';
+import { config } from '@config';
 import { onEachMessage } from '@consumers/notifications.consumer';
 import type { EachMessagePayload } from '@rniverse/connectors/kafka';
 import { ulid } from '@rniverse/utils/id';
-import { email, getApp, resend, rows } from '../utils';
+import { t } from '@rniverse/utils/valibot';
+import { schema$notification } from '@schema/api/notification.schema';
+import { store } from '@services/notification/orchestrator';
+import { email, fake, getApp, resend, rows, UNVERIFIED_FROM } from '../utils';
 
 /** A kafkajs message as the consumer receives it — called directly, no broker. */
 function message(value: string | null): EachMessagePayload {
@@ -73,5 +77,100 @@ describe('notifications consumer — onEachMessage', () => {
 		const calls = resend.mock.calls.length;
 		await onEachMessage(message('nope'));
 		expect(resend.mock.calls.length).toBe(calls);
+	});
+
+	it('a NUL in the html is rejected before anything is sent — redelivered, still never sent', async () => {
+		const id = ulid.generate();
+		const poison = JSON.stringify({
+			id,
+			channel: 'email',
+			payload: { to: ['a@b.co'], subject: 's', html: 'a\u0000b' },
+		});
+		expect(poison).toContain('\\u0000');
+		const calls = resend.mock.calls.length;
+		await onEachMessage(message(poison));
+		await onEachMessage(message(poison)); // Kafka redelivers
+		expect(resend.mock.calls.length).toBe(calls);
+		const row = await rejected();
+		expect(row.id).toBe(id);
+		const [audit] = await rows.failures(id);
+		expect(audit?.reason).toStartWith('schema validation failed');
+		expect(audit?.reason).not.toContain('\u0000');
+	});
+
+	it('data Postgres refuses (past a validation gap) is poison: recorded, offset commits, provider called exactly once across the partition', async () => {
+		// Simulate a gap in validation: the consumer's schema lets the NUL
+		// through, so only Postgres catches it.
+		const strict = schema$notification.message;
+		const loose = t.object({
+			id: t.string(),
+			channel: t.literal('email'),
+			payload: t.object({
+				to: t.array(t.string()),
+				subject: t.string(),
+				html: t.string(),
+			}),
+		});
+		schema$notification.message = loose as unknown as typeof strict;
+		const calls = resend.mock.calls.length;
+		try {
+			const id = ulid.generate();
+			const poison = message(
+				JSON.stringify({
+					id,
+					channel: 'email',
+					payload: { to: ['a@b.co'], subject: 's', html: 'a\u0000b' },
+				}),
+			);
+			await onEachMessage(poison); // must not throw: a throw = redelivery
+			await onEachMessage(poison); // a redelivery anyway: skipped
+			expect(resend.mock.calls.length).toBe(calls);
+			const row = await rejected();
+			expect(row.id).toBe(id);
+			const [audit] = await rows.failures(id);
+			expect(audit?.reason).toStartWith('not storable');
+			expect(audit?.reason).toContain('22P05');
+		} finally {
+			schema$notification.message = strict;
+		}
+		// The partition isn't stuck: the next message goes out, once.
+		const next = ulid.generate();
+		await onEachMessage(
+			message(JSON.stringify({ id: next, ...email('after') })),
+		);
+		expect(resend.mock.calls.length).toBe(calls + 1);
+		expect((await rows.notification(next))?.status).toBe('sent');
+	});
+
+	it('a genuine infra error still propagates, so Kafka redelivers', async () => {
+		const claim = spyOn(store, 'claim').mockRejectedValueOnce(
+			new Error('connection refused'),
+		);
+		try {
+			const id = ulid.generate();
+			await expect(
+				onEachMessage(message(JSON.stringify({ id, ...email('infra') }))),
+			).rejects.toThrow('connection refused');
+			expect(fake.requests).toHaveLength(0);
+		} finally {
+			claim.mockRestore();
+		}
+	});
+
+	it('an async notification gets the configured max_attempts', async () => {
+		const id = ulid.generate();
+		await onEachMessage(
+			message(
+				JSON.stringify({
+					v: 1,
+					id,
+					...email('async-attempts', { from: UNVERIFIED_FROM }),
+				}),
+			),
+		);
+		const row = await rows.notification(id);
+		expect(row?.status).toBe('pending');
+		expect(row?.max_attempts).toBe(config.notification.maxAttempts);
+		expect(config.notification.maxAttempts).toBeGreaterThan(1);
 	});
 });

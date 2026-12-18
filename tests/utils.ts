@@ -7,6 +7,8 @@ import { eq, sql } from '@rniverse/connectors/drizzle';
 import { sleep } from '@rniverse/utils/generic';
 import { service$email } from '@services';
 
+export { fake } from './fake-resend';
+
 export type App = Awaited<ReturnType<typeof init>>;
 
 // Build the app + open connections exactly once, shared across every test file
@@ -31,9 +33,9 @@ export async function call<T = any>(
 	app: App,
 	method: string,
 	path: string,
-	opts: { body?: unknown } = {},
+	opts: { body?: unknown; headers?: Record<string, string> } = {},
 ): Promise<CallResult<T>> {
-	const headers: Record<string, string> = {};
+	const headers: Record<string, string> = { ...opts.headers };
 	if (opts.body !== undefined) headers['content-type'] = 'application/json';
 	const res = await app.handle(
 		new Request(`http://localhost${path}`, {
@@ -54,28 +56,17 @@ export async function call<T = any>(
 
 // --- email -----------------------------------------------------------------
 
-// Resend's test inboxes (resend.com/docs/dashboard/emails/send-test-emails):
-// real API calls, no real mail. `+label` tags a scenario in the dashboard.
+// Resend's test inbox address shape. Sends go to the in-process stand-in
+// (tests/fake-resend.ts), never to Resend; `+label` tags a scenario.
 export const delivered = (label: string) => `delivered+${label}@resend.dev`;
 
-// A sender on a domain the Resend account hasn't verified — Resend rejects
-// the send with a real API error, the provider-failure path without mocking.
+// A sender on a domain the account hasn't verified — the stand-in rejects
+// it with 403 like Resend does: the provider-failure path without mocking.
 export const UNVERIFIED_FROM = 'Notify Test <notify-test@example.com>';
 
-// Every send still goes to the real Resend API — spaced out, because Resend
-// allows ~2 requests/s and a 429 would read as a provider failure. The spy
-// also counts sends (`resend.mock.calls`).
-const GAP_MS = 600;
-let last = 0;
-const send = service$email.send;
-export const resend = spyOn(service$email, 'send').mockImplementation(
-	async (payload, idempotencyKey) => {
-		const wait = last + GAP_MS - Date.now();
-		if (wait > 0) await sleep(wait);
-		last = Date.now();
-		return send(payload, idempotencyKey);
-	},
-);
+// Counts provider calls at the service boundary (`resend.mock.calls`); the
+// stand-in records the HTTP requests themselves (`fake.requests`).
+export const resend = spyOn(service$email, 'send');
 
 export const email = (label: string, extra: { from?: string } = {}) => ({
 	channel: 'email' as const,
