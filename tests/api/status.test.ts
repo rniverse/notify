@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'bun:test';
 import { enum$error } from '@enums/errors.enum';
-import { ulid } from '@rniverse/utils';
+import { ulid } from '@rniverse/utils/id';
 import { call, email, getApp, UNVERIFIED_FROM } from '../utils';
 
 describe('GET /api/notification/status/:id', () => {

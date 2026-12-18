@@ -3,8 +3,9 @@ import type {
 	KafkaSASLConfig,
 	KafkaTLSConfig,
 } from '@rniverse/connectors/kafka';
-import { boundedParseInt, environment as env } from '@rniverse/utils';
 import { duration } from '@rniverse/utils/duration';
+import { environment as env } from '@rniverse/utils/env';
+import { boundedParseInt } from '@rniverse/utils/generic';
 
 // Standard Kafka security protocols — only SASL_SSL used today, others
 // supported since they're cheap to keep correct (spec.md §15).

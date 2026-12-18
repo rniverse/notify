@@ -1,7 +1,7 @@
 import { config } from '@config';
 import { kafka, pg } from '@connections';
 import { notifications } from '@db/schema';
-import { log } from '@rniverse/utils';
+import { log } from '@rniverse/utils/logger';
 import type { NotificationChannel } from '@schema/types';
 
 /**

@@ -2,7 +2,7 @@ import { describe, expect, it, spyOn } from 'bun:test';
 import { pg } from '@connections';
 import { notifications } from '@db/schema';
 import { sweep } from '@jobs/retry.job';
-import { ulid } from '@rniverse/utils';
+import { ulid } from '@rniverse/utils/id';
 import { service$notification } from '@services';
 import { email, getApp } from '../utils';
 

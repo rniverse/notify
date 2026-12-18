@@ -1,4 +1,4 @@
-import { sync$seq } from '@rniverse/utils';
+import { sync$seq } from '@rniverse/utils/seq';
 
 // Postgres advisory-lock keys for cron jobs that must run at most once
 // across all instances (spec.md §7). Sequential, not hardcoded — same

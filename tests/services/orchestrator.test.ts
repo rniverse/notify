@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'bun:test';
 import { pg } from '@connections';
 import { failed_notifications } from '@db/schema';
-import { ulid } from '@rniverse/utils';
+import { ulid } from '@rniverse/utils/id';
 import { service$notification } from '@services';
 import { email, getApp, resend, rows, UNVERIFIED_FROM } from '../utils';
 

@@ -1,4 +1,4 @@
-import { t } from '@rniverse/utils';
+import { t } from '@rniverse/utils/valibot';
 
 const emailPayload = t.object({
 	to: t.array(t.pipe(t.string(), t.email())),

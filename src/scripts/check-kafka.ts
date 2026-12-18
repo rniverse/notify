@@ -4,7 +4,7 @@
 // declared under config.kafka.producers/consumers actually exists.
 import { config } from '@config';
 import { kafka } from '@connections/kafka.connection';
-import { log } from '@rniverse/utils';
+import { log } from '@rniverse/utils/logger';
 
 try {
 	await kafka.connect();

@@ -2,7 +2,8 @@ import { pg } from '@connections';
 import { failed_notifications, failures, notifications } from '@db/schema';
 import { eq } from '@rniverse/connectors/drizzle';
 import { reasonOf } from '@rniverse/shared/error';
-import { log, ulid } from '@rniverse/utils';
+import { ulid } from '@rniverse/utils/id';
+import { log } from '@rniverse/utils/logger';
 import type { NotificationInput, SendOpts, SendOutcome } from '@schema/types';
 import { dispatch } from './dispatch';
 

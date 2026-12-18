@@ -1,1 +1,1 @@
-export { ok } from '@rniverse/utils';
+export { ok } from '@rniverse/utils/result';

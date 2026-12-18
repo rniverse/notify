@@ -1,7 +1,7 @@
 import { config } from '@config';
 import { kafka } from '@connections';
 import type { EachMessagePayload } from '@rniverse/connectors/kafka';
-import { log } from '@rniverse/utils';
+import { log } from '@rniverse/utils/logger';
 import { retry } from '@rniverse/utils/resilience';
 import { onEachMessage as notifications } from './notifications.consumer';
 
